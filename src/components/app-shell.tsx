@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useState } from "react";
-import { Activity, BookOpen, Crosshair, Users, BellRing, ClipboardList, Newspaper, Radar, Sparkles, Target, TrendingUp } from "lucide-react";
+import { Activity, BookOpen, Crosshair, Rss, Zap, Users, BellRing, ClipboardList, Newspaper, Radar, Sparkles, Target, TrendingUp } from "lucide-react";
 import { TVWidget, TV } from "@/components/tv-widget";
 import { cn } from "@/lib/utils";
 
@@ -11,6 +11,8 @@ const NAV = [
   { href: "/market", label: "Market", icon: TrendingUp },
   { href: "/terminal", label: "Scan & Chart", icon: Crosshair },
   { href: "/signals", label: "Signal Scanner", icon: Radar },
+  { href: "/mtf", label: "MTF Signals", icon: Crosshair },
+  { href: "/snr", label: "SNR Live", icon: Crosshair },
   { href: "/orderflow", label: "Order Flow", icon: Target },
   { href: "/analyze", label: "AI Analyzer", icon: Sparkles },
   { href: "/indicator", label: "Indicator", icon: Target },
@@ -18,6 +20,8 @@ const NAV = [
   { href: "/journal", label: "Trade Journal", icon: ClipboardList },
   { href: "/council", label: "AI Council", icon: Users },
   { href: "/newsdesk", label: "News Signal", icon: BellRing },
+  { href: "/ai-signal", label: "AI Signal Pro", icon: Zap },
+  { href: "/headlines", label: "News Scanner", icon: Rss },
   { href: "/dashboard", label: "Journal", icon: BookOpen },
 ];
 

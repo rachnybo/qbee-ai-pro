@@ -2,6 +2,10 @@ import Anthropic from "@anthropic-ai/sdk";
 import { NextResponse } from "next/server";
 
 import { gate } from "@/lib/gate";
+import { runConfluence, SMT_MAP, type Concepts, type Flow } from "@/lib/confluence";
+import { analyzePatterns } from "@/lib/snr-patterns";
+import { analyzeIct, modelText } from "@/lib/ict-model";
+
 const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 const MODEL = process.env.ANALYZE_MODEL || "claude-opus-5-5";
 const FALLBACK = "claude-sonnet-5-5";
@@ -13,6 +17,15 @@ const MODES = {
   swing: { label: "Swing", tfs: ["1week", "1day", "4h"], names: ["W1 (bias)", "D1 (context)", "H4 (entry)"], raw: [30, 50, 80] },
 } as const;
 type Mode = keyof typeof MODES;
+
+type Cfg = { label: string; tfs: readonly string[]; names: readonly string[]; raw: readonly number[] };
+const LADDER: Record<string, { tfs: string[]; names: string[] }> = {
+  "1min": { tfs: ["15min", "5min", "1min"], names: ["M15 (bias)", "M5 (context)", "M1 (entry)"] },
+  "5min": { tfs: ["1h", "15min", "5min"], names: ["H1 (bias)", "M15 (context)", "M5 (entry)"] },
+  "15min": { tfs: ["4h", "1h", "15min"], names: ["H4 (bias)", "H1 (context)", "M15 (entry)"] },
+  "1h": { tfs: ["1day", "4h", "1h"], names: ["D1 (bias)", "H4 (context)", "H1 (entry)"] },
+  "4h": { tfs: ["1week", "1day", "4h"], names: ["W1 (bias)", "D1 (context)", "H4 (entry)"] },
+};
 
 type C = { t: string; o: number; h: number; l: number; c: number };
 
@@ -98,9 +111,9 @@ function summarize(cs: C[], name: string, rawN: number) {
 }
 
 const BIN: Record<string, string> = { "XAU/USD": "XAUUSDT", "BTC/USD": "BTCUSDT", "ETH/USD": "ETHUSDT" };
-const BIN_TF: Record<string, string> = { "5min": "5m", "15min": "15m", "1h": "1h", "4h": "4h", "1day": "1d", "1week": "1w" };
+const BIN_TF: Record<string, string> = { "1min": "1m", "5min": "5m", "15min": "15m", "1h": "1h", "4h": "4h", "1day": "1d", "1week": "1w" };
 
-async function orderFlow(symbol: string, tf: string): Promise<string | null> {
+async function orderFlow(symbol: string, tf: string): Promise<{ text: string; flow: Flow } | null> {
   const bs = BIN[symbol], bi = BIN_TF[tf];
   if (!bs || !bi) return null;
   try {
@@ -119,12 +132,15 @@ async function orderFlow(symbol: string, tf: string): Promise<string | null> {
     const sumV = l20.reduce((s, r) => s + r.vol, 0);
     const buyPct = sumV > 0 ? Math.round(((sumV + sumD) / 2 / sumV) * 100) : 50;
     const lines = rows.slice(-30).map((r) => `${r.t},${r.c},${r.vol.toFixed(2)},${r.delta.toFixed(2)}`).join("\n");
-    return (
-      `Source: Binance ${bs} perpetual, ${bi} candles. Real taker data: delta = taker buy volume minus taker sell volume. ` +
-      `Prices can differ slightly from spot ${symbol}, so use it for buying/selling PRESSURE only, not for price levels.\n` +
-      `Last 20 candles: net delta ${sumD.toFixed(2)}, buy share ${buyPct}% (${sumD >= 0 ? "buyers dominate" : "sellers dominate"}).\n` +
-      `Last 30 candles (time,close,volume,delta):\n${lines}`
-    );
+    const cvd10 = rows.slice(-10).reduce((s, r) => s + r.delta, 0);
+    return {
+      flow: { buyPct, sumD, cvd10 },
+      text:
+        `Source: Binance ${bs} perpetual, ${bi} candles. Real taker data: delta = taker buy volume minus taker sell volume. ` +
+        `Prices can differ slightly from spot ${symbol}, so use it for buying/selling PRESSURE only, not for price levels.\n` +
+        `Last 20 candles: net delta ${sumD.toFixed(2)}, buy share ${buyPct}% (${sumD >= 0 ? "buyers dominate" : "sellers dominate"}).\n` +
+        `Last 30 candles (time,close,volume,delta):\n${lines}`,
+    };
   } catch {
     return null;
   }
@@ -165,6 +181,8 @@ const SYSTEM = `You are a disciplined senior ICT/SMC and order-flow trader. Work
 
 Rules:
 - Use only prices that appear in the data. Never invent levels.
+- A "CONFLUENCE ENGINE" section contains levels computed by code (FVG, OB, SNR, sweeps, SMT, order-flow votes). Use those levels for entry/SL/TP. Never contradict the engine verdict: if it says WAIT, answer NO TRADE.
+- A "SNR + ICT MODEL ENGINE" section lists key levels (Classic A/V, RBS/SBR, QM, trend lines) and PD arrays (OB, FVG, IFVG, BPR, OTE) together with CISD, liquidity sweeps and premium/discount. Prefer entries where a PD array overlaps a key level and is confirmed by a CISD or a liquidity sweep, in the direction of the HTF bias. Use its levels for entry/SL/TP. Name the model in "setup" (for example "OB + Classic V + CISD"). Never invent a model that is not listed.
 - Prefer LIMIT entries at an order block / FVG / retest level. Use MARKET only if the trigger candle has already closed and price is still near the entry.
 - Stop loss goes beyond the structure that invalidates the idea, at least 0.5 x ATR(entry timeframe) away from entry.
 - TP1 = nearest opposing liquidity or swing level, TP2 = the next one. Minimum RR to TP1 is 1.5. If no logical SL gives RR >= 1.5, answer NO TRADE.
@@ -227,21 +245,47 @@ export async function POST(req: Request) {
   if (g) return g;
   const t0 = Date.now();
   try {
-    const { symbol = "XAU/USD", mode = "scalp" } = await req.json();
-    const cfg = MODES[mode as Mode];
-    if (!cfg) return NextResponse.json({ error: "bad mode" }, { status: 400 });
+    const body = await req.json();
+    const { symbol = "XAU/USD", mode = "scalp", tf, minScore = 60 } = body;
+    const concepts: Concepts = { ICT: true, SMT: true, SNR: true, ORDERFLOW: true, ...(body.concepts || {}) };
+    const cfg: Cfg | undefined = tf
+      ? LADDER[tf] && { label: `Custom ${tf}`, ...LADDER[tf], raw: [30, 50, 80] }
+      : MODES[mode as Mode];
+    if (!cfg) return NextResponse.json({ error: "bad mode/tf" }, { status: 400 });
 
-    const sets = await Promise.all(cfg.tfs.map((tf) => getCandles(symbol, tf, 220)));
-    const sums = sets.map((cs, i) => summarize(cs, cfg.names[i], cfg.raw[i]));
     const entryTf = cfg.tfs[2];
-    const [flow, cal] = await Promise.all([orderFlow(symbol, entryTf), calendar()]);
+    const pairs = concepts.SMT ? SMT_MAP[symbol] || [] : [];
+    const [sets, smtSets, flowRes, cal] = await Promise.all([
+      Promise.all(cfg.tfs.map((t) => getCandles(symbol, t, 220))),
+      Promise.all(pairs.map((p) => getCandles(p.sym, entryTf, 60).then((cs) => ({ ...p, cs })).catch(() => null))),
+      concepts.ORDERFLOW ? orderFlow(symbol, entryTf) : Promise.resolve(null),
+      calendar(),
+    ]);
+    const sums = sets.map((cs, i) => summarize(cs, cfg.names[i], cfg.raw[i]));
+    const flow = flowRes?.text ?? null;
     const price = sets[2][sets[2].length - 1].c;
+
+    const conf = runConfluence({
+      cs: sets,
+      price,
+      concepts,
+      minScore: Number(minScore),
+      now: new Date(),
+      smt: smtSets.filter(Boolean) as { sym: string; inverse: boolean; cs: C[] }[],
+      flow: flowRes?.flow ?? null,
+    });
+
+    const modelPats = analyzePatterns(sets[2], sums[2].atr);
+    const modelIct = analyzeIct(sets[2], sums[2].atr, modelPats);
+    const modelTxt = modelText(modelPats, modelIct, price);
 
     const user =
       `Symbol: ${symbol}\nStyle: ${cfg.label}\nNow (UTC): ${new Date().toISOString()}\n` +
       `Current price (last ${entryTf} close, may still be forming): ${nf(price)}\n\n` +
       `${sums.map((s) => s.text).join("\n\n")}\n\n` +
-      `## ORDER FLOW\n${flow ?? "Not available for this symbol."}\n\n` +
+      `## SNR + ICT MODEL ENGINE\n${modelTxt}\n\n` +
+      `## CONFLUENCE ENGINE\n${conf.text}\n\n` +
+      (concepts.ORDERFLOW ? `## ORDER FLOW\n${flow ?? "Not available for this symbol."}\n\n` : "") +
       `## HIGH-IMPACT NEWS (next 36h)\n${cal ?? "Calendar unavailable."}`;
 
     let used = MODEL;
@@ -259,10 +303,17 @@ export async function POST(req: Request) {
     if (!m) throw new Error("AI did not return JSON. Raw: " + text.slice(0, 200));
     const analysis = validate(JSON.parse(m[0]), price, sums[2].atr);
 
+    if ((analysis.direction === "BUY" || analysis.direction === "SELL") && analysis.direction !== conf.direction) {
+      analysis.warnings = [...(analysis.warnings || []), `Confluence ${conf.score}/100 (min ${conf.minScore}) ឬ concept ប្រឆាំងគ្នា → មិនផ្តល់ signal`];
+      analysis.direction = "NO TRADE";
+    }
+
     return NextResponse.json({
       symbol,
       mode,
       analysis,
+      snrIct: { patterns: modelPats, ict: modelIct },
+      confluence: { direction: conf.direction, score: conf.score, min: conf.minScore, parts: conf.parts, conflicts: conf.conflicts },
       meta: { model: used, seconds: Math.round((Date.now() - t0) / 100) / 10, orderFlow: !!flow, news: !!cal },
       at: new Date().toISOString(),
     });
